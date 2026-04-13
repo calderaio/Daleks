@@ -257,6 +257,8 @@ let state, canvas, ctx, cellSize, highScore, explosion = null;
 let retroMode = false;
 let autoplayActive = false;
 let autoplayTimer = null;
+let canvasReady = false;
+let pressedKeys = new Set();
 
 // Learning AI weights
 const DEFAULT_WEIGHTS = {
@@ -286,6 +288,11 @@ let learnFast = false;
 let recentScores = [];
 let scoreHistory = []; // rolling average history for graph
 let gamesPlayed = +(localStorage.getItem('daleksGamesPlayed') || 0);
+
+function getActiveWeights() {
+  if (learningMode) return aiWeights;
+  return population.length > 0 ? population[0].w : DEFAULT_WEIGHTS;
+}
 
 function loadPopulation() {
   try {
@@ -558,14 +565,23 @@ function setupCanvas() {
   canvas = document.getElementById('canvas');
   ctx = canvas.getContext('2d');
   sizeCanvas();
-  window.addEventListener('resize', () => { sizeCanvas(); render(); });
+  if (canvasReady) return;
+  window.addEventListener('resize', onResize);
   canvas.addEventListener('click', onCanvasClick);
-  canvas.addEventListener('touchend', e => {
-    e.preventDefault();
-    const t = e.changedTouches[0];
-    const rect = canvas.getBoundingClientRect();
-    handleClick(t.clientX - rect.left, t.clientY - rect.top);
-  });
+  canvas.addEventListener('touchend', onCanvasTouchEnd, { passive: false });
+  canvasReady = true;
+}
+
+function onResize() {
+  sizeCanvas();
+  render();
+}
+
+function onCanvasTouchEnd(e) {
+  e.preventDefault();
+  const t = e.changedTouches[0];
+  const rect = canvas.getBoundingClientRect();
+  handleClick(t.clientX - rect.left, t.clientY - rect.top);
 }
 
 function sizeCanvas() {
@@ -840,6 +856,32 @@ function drawGraph() {
   gctx.fillText('best', 30, 10);
   gctx.fillStyle = retroMode ? '#000' : '#888';
   gctx.fillText(maxVal + '', w - 30, 10);
+}
+
+function countApproachAngles(px, py, daleks) {
+  const angles = {};
+  for (const dk of daleks) {
+    const [bx, by] = parseKey(dk);
+    const a = Math.sign(px - bx) + ',' + Math.sign(py - by);
+    angles[a] = (angles[a] || 0) + 1;
+  }
+  return angles;
+}
+
+function countScrapLines(px, py, daleks, scrap) {
+  let matches = 0;
+  for (const dk of daleks) {
+    const [bx, by] = parseKey(dk);
+    const sdx = Math.sign(px - bx), sdy = Math.sign(py - by);
+    const steps = Math.max(Math.abs(px - bx), Math.abs(py - by));
+    for (let s = 1; s < steps; s++) {
+      if (scrap.has(key(bx + sdx * s, by + sdy * s))) {
+        matches++;
+        break;
+      }
+    }
+  }
+  return matches;
 }
 
 function onCanvasClick(e) {
@@ -1157,38 +1199,43 @@ function getValidMoves(px, py, daleks, scrap) {
 }
 
 // Quick heuristic score for a board state (used at leaf nodes)
-function quickEval(px, py, daleks, scrap, destroyed) {
-  let score = destroyed * 100;
+function quickEval(px, py, daleks, scrap, destroyed, weights = getActiveWeights()) {
+  let score = destroyed * weights.destroyedW;
   if (daleks.size === 0) return score + 10000; // level complete!
 
   // Escape routes
   const escapes = getValidMoves(px, py, daleks, scrap).length;
-  score += escapes * 15;
+  score += escapes * weights.escapeW;
   if (escapes === 0) score -= 5000; // forced teleport = very bad
 
+  score += daleks.size * weights.remainingW;
+
+  const minDist = (() => {
+    let best = Infinity;
+    for (const dk of daleks) {
+      const [bx, by] = parseKey(dk);
+      best = Math.min(best, Math.max(Math.abs(px - bx), Math.abs(py - by)));
+    }
+    return best;
+  })();
+  if (minDist <= 1) score += weights.minDistClose;
+  else if (minDist === 2) score += weights.minDist2;
+  else if (minDist <= 5) score += weights.minDistMid;
+  else score += weights.minDistFar;
+
+  score += (Math.abs(px - Math.floor(COLS / 2)) + Math.abs(py - Math.floor(ROWS / 2))) * weights.centerW;
+
   // Prefer positions where daleks share approach angles (future collisions)
-  const angles = {};
-  for (const dk of daleks) {
-    const [bx, by] = parseKey(dk);
-    const a = Math.sign(px - bx) + ',' + Math.sign(py - by);
-    angles[a] = (angles[a] || 0) + 1;
-  }
+  const angles = countApproachAngles(px, py, daleks);
   for (const c of Object.values(angles)) {
-    if (c > 1) score += c * 25;
+    if (c > 1) {
+      score += (c - 1) * weights.futureCollW;
+      score += c * weights.dupeAngleW;
+    }
   }
 
   // Daleks with scrap in their path
-  for (const dk of daleks) {
-    const [bx, by] = parseKey(dk);
-    const sdx = Math.sign(px - bx), sdy = Math.sign(py - by);
-    const steps = Math.max(Math.abs(px - bx), Math.abs(py - by));
-    for (let s = 1; s < steps; s++) {
-      if (scrap.has(key(bx + sdx * s, by + sdy * s))) {
-        score += 20;
-        break;
-      }
-    }
-  }
+  score += countScrapLines(px, py, daleks, scrap) * weights.scrapLineW;
 
   return score;
 }
@@ -1198,7 +1245,7 @@ function quickEval(px, py, daleks, scrap, destroyed) {
 const ROLLOUT_DEPTH = 15;
 const BEAM_WIDTH = 4;
 
-function rollout(startPx, startPy, startDaleks, startScrap) {
+function rollout(startPx, startPy, startDaleks, startScrap, weights = getActiveWeights()) {
   // Beam: array of {px, py, daleks, scrap, totalDestroyed, needsTeleport}
   let beam = [{
     px: startPx, py: startPy,
@@ -1242,8 +1289,8 @@ function rollout(startPx, startPy, startDaleks, startScrap) {
       // Level-complete paths win
       if ((a.daleks.size === 0) !== (b.daleks.size === 0)) return a.daleks.size === 0 ? -1 : 1;
       // Otherwise: most destroyed + best position
-      const sa = quickEval(a.px, a.py, a.daleks, a.scrap, a.totalDestroyed);
-      const sb = quickEval(b.px, b.py, b.daleks, b.scrap, b.totalDestroyed);
+      const sa = quickEval(a.px, a.py, a.daleks, a.scrap, a.totalDestroyed, weights);
+      const sb = quickEval(b.px, b.py, b.daleks, b.scrap, b.totalDestroyed, weights);
       return sb - sa;
     });
 
@@ -1262,6 +1309,7 @@ function rollout(startPx, startPy, startDaleks, startScrap) {
 
 // Fast greedy AI: 3-turn lookahead, no beam search (for fast training mode)
 function pickMoveFast() {
+  const weights = getActiveWeights();
   const validMoves = getValidMoves(state.px, state.py, state.daleks, state.scrap);
 
   // Evaluate sonic quickly
@@ -1280,30 +1328,23 @@ function pickMoveFast() {
   for (const d of validMoves) {
     const nx = state.px + d.dx, ny = state.py + d.dy;
     const s1 = simStep(nx, ny, state.daleks, state.scrap);
-    let score = s1.destroyed * 100;
+    let score = s1.destroyed * weights.destroyedW;
     if (s1.daleks.size === 0) return d; // clears level
 
     // 2-turn lookahead
     const s2 = simStep(nx, ny, s1.daleks, s1.scrap);
-    score += s2.destroyed * 60;
+    score += s2.destroyed * weights.destroyed2W;
     // 3-turn lookahead
     if (s2.daleks.size > 0) {
       const s3 = simStep(nx, ny, s2.daleks, s2.scrap);
-      score += s3.destroyed * 35;
+      score += s3.destroyed * weights.destroyed3W;
     }
 
     // Escape routes
     const esc = getValidMoves(nx, ny, s1.daleks, s1.scrap).length;
-    score += esc * 15;
+    score += esc * weights.escapeW;
     if (esc === 0) score -= 5000;
-
-    // Collision angles
-    const angles = new Set();
-    for (const dk of s1.daleks) {
-      const [bx, by] = parseKey(dk);
-      angles.add(Math.sign(nx - bx) + ',' + Math.sign(ny - by));
-    }
-    score += (s1.daleks.size - angles.size) * 20;
+    score += quickEval(nx, ny, s1.daleks, s1.scrap, 0, weights);
 
     if (score > bestScore) { bestScore = score; bestMove = d; }
   }
@@ -1311,6 +1352,7 @@ function pickMoveFast() {
 }
 
 function runAutoplay() {
+  const weights = getActiveWeights();
   if (!autoplayActive) return;
   if (state.gameOver || state.levelComplete) return;
 
@@ -1365,8 +1407,8 @@ function runAutoplay() {
         if (futureAdj <= adjDaleks || validMoves.length <= 2) {
           // Do rollout after sonic to see if it's worth it
           const simAfter = simStep(state.px, state.py, postSonicDaleks, state.scrap);
-          const r = rollout(state.px, state.py, simAfter.daleks, simAfter.scrap);
-          sonicScore = (adjDaleks + simAfter.destroyed) * 100 + r.destroyed * 80;
+          const r = rollout(state.px, state.py, simAfter.daleks, simAfter.scrap, weights);
+          sonicScore = adjDaleks * weights.destroyedW + simAfter.destroyed * weights.destroyedW + r.destroyed * weights.destroyed2W;
           if (r.needsTeleport) sonicScore -= 50000;
         }
       }
@@ -1397,12 +1439,12 @@ function runAutoplay() {
       break;
     }
 
-    const r = rollout(nx, ny, sim.daleks, sim.scrap);
+    const r = rollout(nx, ny, sim.daleks, sim.scrap, weights);
 
-    let score = (sim.destroyed + r.destroyed) * 100;
+    let score = sim.destroyed * weights.destroyedW + r.destroyed * weights.destroyed2W;
     if (r.needsTeleport) score -= 50000; // huge penalty for needing teleport
     if (r.levelComplete) score += 10000;
-    score += r.escapes * 10;
+    score += r.escapes * weights.escapeW;
 
     if (score > bestScore) {
       bestScore = score;
@@ -1626,30 +1668,42 @@ function tryHaptic() {
 
 // Keyboard support
 document.addEventListener('keydown', e => {
-  if (state && !state.gameOver && !state.levelComplete && !state.lastStandActive) {
-    const map = {
-      'ArrowUp': [0,-1], 'ArrowDown': [0,1], 'ArrowLeft': [-1,0], 'ArrowRight': [1,0],
-      'ArrowUp+ArrowLeft': [-1,-1], 'ArrowUp+ArrowRight': [1,-1],
-      'ArrowDown+ArrowLeft': [-1,1], 'ArrowDown+ArrowRight': [1,1],
-      // Numpad / vim-style
-      'q': [-1,-1], 'w': [0,-1], 'e': [1,-1],
-      'a': [-1,0],  's': [0,0],  'd': [1,0],
-      'y': [-1,1],  'x': [0,1],  'c': [1,1],
-      't': 'teleport', 'r': 'sonic', 'l': 'laststand',
-      ' ': [0,0],
-    };
-    const k = e.key.toLowerCase();
-    const action = map[k];
-    if (action === 'teleport') { doTeleport(); e.preventDefault(); }
+  if (!state || state.gameOver || state.levelComplete || state.lastStandActive) return;
 
-    else if (action === 'sonic') { doSonic(); e.preventDefault(); }
-    else if (action === 'laststand') { doLastStand(); e.preventDefault(); }
-    else if (Array.isArray(action)) {
-      const [dx, dy] = action;
-      if (dx === 0 && dy === 0) doWait(); else doMove(dx, dy);
-      e.preventDefault();
-    }
+  const map = {
+    'q': [-1,-1], 'w': [0,-1], 'e': [1,-1],
+    'a': [-1,0],  's': [0,0],  'd': [1,0],
+    'y': [-1,1],  'x': [0,1],  'c': [1,1],
+    't': 'teleport', 'r': 'sonic', 'l': 'laststand',
+    ' ': [0,0],
+  };
+  const k = e.key.toLowerCase();
+  pressedKeys.add(k);
+  const action = map[k];
+  if (action === 'teleport') { doTeleport(); e.preventDefault(); return; }
+  if (action === 'sonic') { doSonic(); e.preventDefault(); return; }
+  if (action === 'laststand') { doLastStand(); e.preventDefault(); return; }
+  if (Array.isArray(action)) {
+    const [dx, dy] = action;
+    if (dx === 0 && dy === 0) doWait(); else doMove(dx, dy);
+    e.preventDefault();
+    return;
   }
+
+  const dx = (pressedKeys.has('arrowright') ? 1 : 0) - (pressedKeys.has('arrowleft') ? 1 : 0);
+  const dy = (pressedKeys.has('arrowdown') ? 1 : 0) - (pressedKeys.has('arrowup') ? 1 : 0);
+  if (dx !== 0 || dy !== 0) {
+    doMove(dx, dy);
+    e.preventDefault();
+  }
+});
+
+document.addEventListener('keyup', e => {
+  pressedKeys.delete(e.key.toLowerCase());
+});
+
+window.addEventListener('blur', () => {
+  pressedKeys.clear();
 });
 
 // Init menu
